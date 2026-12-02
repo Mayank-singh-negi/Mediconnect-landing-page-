@@ -1,8 +1,14 @@
+const AUTH_API_URL = 'http://localhost:3001/auth';
+const AUTH_SESSION_KEY = 'mediconnect.auth';
+
 const header = document.querySelector('[data-header]');
 const authModal = document.querySelector('#auth');
 const authPanels = [...document.querySelectorAll('[data-auth-panel]')];
 const choiceStatus = document.querySelector('[data-auth-status]');
 let lastFocusedElement = null;
+let signupEmail = '';
+let otpPurpose = 'signup';
+let resendCountdown = null;
 
 const updateHeader = () => {
   header?.classList.toggle('is-scrolled', window.scrollY > 16);
@@ -28,6 +34,8 @@ const showAuthPanel = (name) => {
     panel.hidden = !isActive;
     panel.classList.toggle('is-active', isActive);
   });
+  const title = authModal?.querySelector(`[data-auth-panel="${name}"] h2`);
+  if (title?.id) authModal.setAttribute('aria-labelledby', title.id);
 };
 
 const openAuth = (event) => {
@@ -43,6 +51,8 @@ const openAuth = (event) => {
 
 const closeAuth = () => {
   if (!authModal) return;
+  clearInterval(resendCountdown);
+  resendCountdown = null;
   authModal.classList.remove('is-open');
   authModal.setAttribute('aria-hidden', 'true');
   document.body.style.overflow = '';
@@ -60,6 +70,194 @@ document.querySelectorAll('[data-auth-choice]').forEach((button) => {
     if (choiceStatus) choiceStatus.textContent = panel === 'signup' ? 'Create a patient account in a few simple steps.' : 'Choose Patient, Doctor, or Admin access below.';
     authModal.querySelector(`[data-auth-panel="${panel}"] .auth-back`)?.focus();
   });
+});
+
+const signupForm = document.querySelector('[data-auth-form="signup"]');
+const signupStatus = document.querySelector('[data-signup-status]');
+const otpForm = document.querySelector('[data-otp-form]');
+const otpStatus = document.querySelector('[data-otp-status]');
+const otpInputs = [...document.querySelectorAll('.otp-inputs input')];
+const resendButton = document.querySelector('[data-otp-resend]');
+const otpEmail = document.querySelector('[data-otp-email]');
+
+const requestJson = async (path, body) => {
+  const response = await fetch(`${AUTH_API_URL}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    const message = Array.isArray(result.message) ? result.message.join(' ') : result.message;
+    throw new Error(message || `Request failed (${response.status}).`);
+  }
+  return result;
+};
+
+const startResendCountdown = (seconds = 30) => {
+  clearInterval(resendCountdown);
+  let remaining = seconds;
+  resendButton.disabled = true;
+  resendButton.textContent = `Resend OTP in ${remaining}s`;
+  resendCountdown = setInterval(() => {
+    remaining -= 1;
+    if (remaining <= 0) {
+      clearInterval(resendCountdown);
+      resendCountdown = null;
+      resendButton.disabled = false;
+      resendButton.textContent = 'Resend OTP';
+      return;
+    }
+    resendButton.textContent = `Resend OTP in ${remaining}s`;
+  }, 1000);
+};
+
+const resetOtpInputs = () => {
+  otpInputs.forEach((input) => { input.value = ''; });
+};
+
+const showOtpPanel = (email, purpose = 'signup') => {
+  signupEmail = email;
+  otpPurpose = purpose;
+  otpEmail.textContent = email;
+  if (otpStatus) otpStatus.textContent = '';
+  otpForm.querySelector('button[type="submit"]').firstChild.textContent = purpose === 'signup'
+    ? 'Verify & Create Account '
+    : 'Verify & Log In ';
+  resetOtpInputs();
+  showAuthPanel('otp');
+  startResendCountdown();
+  otpInputs[0]?.focus();
+};
+
+signupForm?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!signupForm.reportValidity()) return;
+
+  const submitButton = signupForm.querySelector('button[type="submit"]');
+  const formData = new FormData(signupForm);
+  const details = {
+    fullName: formData.get('fullName'),
+    email: formData.get('email'),
+    phone: String(formData.get('phone')).replace(/[\s()-]/g, ''),
+    dob: formData.get('dob'),
+    gender: formData.get('gender'),
+  };
+  submitButton.disabled = true;
+  submitButton.firstChild.textContent = 'Sending OTP... ';
+  signupForm.setAttribute('aria-busy', 'true');
+  signupStatus.textContent = '';
+
+  try {
+    const result = await requestJson('/patient/signup', details);
+    showOtpPanel(result.email || details.email);
+  } catch (error) {
+    console.error('Patient signup OTP request failed:', error);
+    signupStatus.textContent = error instanceof Error ? error.message : 'Unable to send a verification code. Please try again.';
+  } finally {
+    submitButton.disabled = false;
+    submitButton.firstChild.textContent = 'Send Verification OTP ';
+    signupForm.removeAttribute('aria-busy');
+  }
+});
+
+document.querySelector('[data-otp-back]')?.addEventListener('click', () => {
+  clearInterval(resendCountdown);
+  resendCountdown = null;
+  showAuthPanel(otpPurpose === 'signup' ? 'signup' : 'login');
+});
+
+document.querySelector('[data-otp-change-email]')?.addEventListener('click', () => {
+  clearInterval(resendCountdown);
+  resendCountdown = null;
+  showAuthPanel(otpPurpose === 'signup' ? 'signup' : 'login');
+  const emailForm = otpPurpose === 'signup'
+    ? signupForm
+    : document.querySelector('[data-role-form="patient"]');
+  emailForm?.elements.email.focus();
+});
+
+document.querySelector('[data-patient-login]')?.addEventListener('click', (event) => {
+  event.preventDefault();
+  showAuthPanel('login');
+  document.querySelector('[data-role-tab="patient"]')?.click();
+  document.querySelector('[data-role-form="patient"] input[name="email"]')?.focus();
+});
+
+otpInputs.forEach((input, index) => {
+  input.addEventListener('input', () => {
+    input.value = input.value.replace(/\D/g, '').slice(-1);
+    if (input.value) otpInputs[index + 1]?.focus();
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Backspace' && !input.value) otpInputs[index - 1]?.focus();
+    if (event.key === 'ArrowLeft') otpInputs[index - 1]?.focus();
+    if (event.key === 'ArrowRight') otpInputs[index + 1]?.focus();
+  });
+  input.addEventListener('paste', (event) => {
+    event.preventDefault();
+    const digits = event.clipboardData.getData('text').replace(/\D/g, '').slice(0, otpInputs.length);
+    [...digits].forEach((digit, digitIndex) => {
+      if (otpInputs[digitIndex]) otpInputs[digitIndex].value = digit;
+    });
+    otpInputs[Math.min(digits.length, otpInputs.length - 1)]?.focus();
+  });
+});
+
+resendButton?.addEventListener('click', async () => {
+  resendButton.disabled = true;
+  if (otpStatus) otpStatus.textContent = '';
+  try {
+    await requestJson('/patient/resend-otp', { email: signupEmail });
+    if (otpStatus) otpStatus.textContent = 'A new verification code has been sent.';
+    startResendCountdown();
+  } catch (error) {
+    console.error('Patient signup OTP resend failed:', error);
+    if (otpStatus) otpStatus.textContent = error instanceof Error ? error.message : 'Unable to resend the code. Please try again.';
+    const waitSeconds = Number(error instanceof Error && error.message.match(/wait (\d+) seconds/)?.[1]);
+    if (waitSeconds > 0) startResendCountdown(waitSeconds);
+    else resendButton.disabled = false;
+  }
+});
+
+otpForm?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!otpForm.reportValidity()) return;
+  const submitButton = otpForm.querySelector('button[type="submit"]');
+  const otp = otpInputs.map((input) => input.value).join('');
+  submitButton.disabled = true;
+  submitButton.firstChild.textContent = 'Verifying... ';
+  otpForm.setAttribute('aria-busy', 'true');
+  otpStatus.textContent = '';
+
+  try {
+    const result = await requestJson('/patient/verify-otp', { email: signupEmail, otp });
+    if (typeof result.token !== 'string' || !result.token) {
+      throw new Error('The server did not return an authentication token.');
+    }
+    sessionStorage.setItem(AUTH_SESSION_KEY, JSON.stringify({
+      token: result.token,
+      user: result.user,
+    }));
+    otpStatus.textContent = otpPurpose === 'signup'
+      ? 'Your patient account is ready. You are now signed in.'
+      : 'You are now signed in.';
+    submitButton.firstChild.textContent = otpPurpose === 'signup' ? 'Account created ' : 'Logged in ';
+    submitButton.disabled = true;
+    clearInterval(resendCountdown);
+    resendCountdown = null;
+    authModal.classList.remove('is-open');
+    authModal.setAttribute('aria-hidden', 'true');
+    document.body.style.overflow = '';
+    window.dispatchEvent(new CustomEvent('mediconnect:patient-authenticated', { detail: result.user }));
+  } catch (error) {
+    console.error('Patient signup OTP verification failed:', error);
+    otpStatus.textContent = error instanceof Error ? error.message : 'Unable to verify the code. Please try again.';
+    submitButton.disabled = false;
+    submitButton.firstChild.textContent = 'Verify & Create Account ';
+  } finally {
+    otpForm.removeAttribute('aria-busy');
+  }
 });
 
 document.querySelectorAll('[data-auth-back]').forEach((button) => {
@@ -85,10 +283,77 @@ document.querySelectorAll('[data-role-tab]').forEach((tab) => {
 });
 
 document.querySelectorAll('[data-auth-form]').forEach((form) => {
-  form.addEventListener('submit', (event) => {
+  form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const status = form.closest('.auth-panel')?.querySelector('[data-form-status]');
-    if (status) status.textContent = 'This secure account flow is ready to connect to your authentication service.';
+    if (form.dataset.authForm !== 'login') {
+      if (status) status.textContent = 'This secure account flow is ready to connect to your authentication service.';
+      return;
+    }
+
+    const role = form.dataset.roleForm;
+    const formData = new FormData(form);
+    const submitButton = form.querySelector('button[type="submit"]');
+    if (!status || !role || !submitButton) return;
+
+    submitButton.disabled = true;
+    form.setAttribute('aria-busy', 'true');
+    if (role === 'patient') {
+      submitButton.firstChild.textContent = 'Sending OTP... ';
+      status.textContent = '';
+      try {
+        const result = await requestJson('/patient/login-otp', { email: formData.get('email') });
+        showOtpPanel(result.email || formData.get('email'), 'login');
+      } catch (error) {
+        console.error('Patient login OTP request failed:', error);
+        status.textContent = error instanceof Error ? error.message : 'Unable to send a verification code. Please try again.';
+      } finally {
+        submitButton.disabled = false;
+        submitButton.firstChild.textContent = 'Send Login OTP ';
+        form.removeAttribute('aria-busy');
+      }
+      return;
+    }
+    status.textContent = 'Signing in…';
+
+    try {
+      const response = await fetch(`${AUTH_API_URL}/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: formData.get('email'),
+          password: formData.get('password'),
+        }),
+      });
+      const result = await response.json();
+
+      if (!response.ok) {
+        const message = Array.isArray(result.message) ? result.message.join(' ') : result.message;
+        throw new Error(message || `Login failed (${response.status}).`);
+      }
+
+      if (result.user?.role !== role) {
+        throw new Error(`This account is registered as ${result.user?.role || 'a different role'}. Select the matching access type and try again.`);
+      }
+
+      if (typeof result.token !== 'string' || !result.token) {
+        throw new Error('The server did not return an authentication token.');
+      }
+
+      sessionStorage.setItem(AUTH_SESSION_KEY, JSON.stringify({
+        token: result.token,
+        user: result.user,
+      }));
+      status.textContent = `Login successful. You are signed in as ${role}.`;
+    } catch (error) {
+      console.error('Login request failed:', error);
+      status.textContent = error instanceof Error
+        ? error.message
+        : 'Unable to log in. Please try again.';
+    } finally {
+      submitButton.disabled = false;
+      form.removeAttribute('aria-busy');
+    }
   });
 });
 
@@ -218,6 +483,40 @@ if (carouselTrack && prevBtn && nextBtn) {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         card.classList.toggle('doctor-card-active');
+      }
+    });
+  });
+}
+
+// FAQ Accordion functionality
+const faqAccordion = document.querySelector('[data-faq-accordion]');
+if (faqAccordion) {
+  const faqItems = faqAccordion.querySelectorAll('[data-faq-item]');
+
+  faqItems.forEach(item => {
+    const question = item.querySelector('.faq-question');
+    question.addEventListener('click', () => {
+      const isActive = item.classList.contains('faq-item-active');
+
+      // Close all items
+      faqItems.forEach(otherItem => {
+        otherItem.classList.remove('faq-item-active');
+        const otherQuestion = otherItem.querySelector('.faq-question');
+        otherQuestion.setAttribute('aria-expanded', 'false');
+      });
+
+      // Open clicked item if it wasn't already active
+      if (!isActive) {
+        item.classList.add('faq-item-active');
+        question.setAttribute('aria-expanded', 'true');
+      }
+    });
+
+    // Keyboard support
+    question.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        question.click();
       }
     });
   });
